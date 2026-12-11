@@ -49,7 +49,7 @@ python -m unittest tests.test_ensemble -v
 python gradio_app.py
 ```
 
-The Streamlit UI is `streamlit run app.py`. Both apps load the text checkpoint only when you ask for a prediction.
+The Streamlit UI is `streamlit run app.py`. If `models/stance_model` is missing, the text score falls back to a keyword baseline so the demo still runs. When that checkpoint is present, the transformer uses CUDA if a GPU is visible.
 
 ## Graph files
 

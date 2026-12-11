@@ -54,6 +54,15 @@ def load_uploaded_graph(path):
 
 
 def predict_stance(text):
+    try:
+        return _predict_stance_model(text)
+    except Exception:
+        from text_baseline import predict_text
+
+        return predict_text(text)
+
+
+def _predict_stance_model(text):
     stance_model, stance_tokenizer = load_text_model()
     inputs = stance_tokenizer(text, return_tensors="pt", truncation=True, padding=True, max_length=128)
     inputs = {k: v.to(device) for k, v in inputs.items()}
