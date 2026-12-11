@@ -1,8 +1,8 @@
 # DisasterMisinformation.AI
 
-**Real-Time Multimodal Disaster Misinformation Detection System**  
-This system detects fake or misleading disaster-related tweets using deep learning, graph neural networks, and multimodal ensemble techniques.  
-Built to combat misinformation during emergencies using live text, image, and graph propagation signals.
+**Multimodal disaster misinformation demo**
+
+The notebooks explore text, image, and graph models. The Gradio and Streamlit apps score a tweet when the local checkpoints are present. A missing image or graph is skipped. It is not filled in as "real".
 
 ## Demo Video
 
@@ -20,138 +20,51 @@ Built to combat misinformation during emergencies using live text, image, and gr
 
 ![Streamlit Screenshot](./screenshots/streamlit_output.png)
 
-## What It Does
-
-The system ingests a tweet (text), an optional image, and optional graph data (showing how the tweet spreads), and classifies it as **real or fake** using:
-
-- *DeBERTa* for text stance classification  
-- *CLIP* for visual–textual consistency  
-- *GNN (GAT/GCN)* for analyzing tweet propagation  
-- *Weighted Ensemble* combining all three
-
-Outputs include:  
-- Class predictions per modality  
-- Confidence scores with interpretation labels (e.g., “HIGH”, “MODERATE”, “LOW”)  
-- Final aggregated decision with real-time feedback
-
-## Tech Stack
-
----------------------------------------------------------------------
-| Layer              | Stack / Tools Used                           |
-|--------------------|----------------------------------------------|
-| Language Models    | DeBERTa (HuggingFace Transformers)           |
-| Vision Models      | CLIP (OpenAI’s vision-language model)        |
-| Graph Networks     | GAT, GCN (via PyTorch Geometric)             |
-| Interface (UI)     | Gradio, Streamlit                            |
-| Deep Learning      | PyTorch, TorchVision                         |
-| Graph Processing   | torch_geometric, networkx                    |
-| Preprocessing      | Pandas, NumPy, Matplotlib                    |
-| Inference/Serving  | Custom pipeline with dynamic loading         |
-| Frontend Visuals   | Markdown rendering, basic CSS styling        |
-| Data Formats       | .pt graph objects, .csv tweet/image metadata |
----------------------------------------------------------------------
-
-## Architecture Overview
-
-```
-                ------------------------
-                │     Tweet Text       |
-                ------------------------
-                          │
-                  ------------------
-                  │  DeBERTa Model │
-                  ------------------
-                          │
-                  ------------------
-                  | Disaster Image |
-                  ------------------
-                          |
-                  --------------
-                  | CLIP Model |
-                  --------------
-                         |
-               ------------------------------------
-               | Ensemble (Soft Voting + Weights) |
-               ------------------------------------
-                         |
-               --------------------
-               | Final Prediction |
-               --------------------
-                         |
-              ----------------------------------
-              | Graph (.pt) ───────▶ GNN Model |
-              ----------------------------------
-```
-
-## Project Structure
+## What is in this repository
 
 ```text
 DisasterMisinformation.AI/
-│
-├── app.py                    # Streamlit-based interface
-├── gradio_app.py             # Gradio-based UI (primary demo)
-├── gnn_model.py              # GCN/GAT model definitions
-├── README.md
-├── requirements.txt
-├── setup_structure.py
-│
-├── src/                      # Core inference logic (predict_clip, predict_stance, etc.)
-├── models/                   # Saved models (GAT, DeBERTa, etc.)
-├── data/                     # Graph files, test CSVs
-├── notebooks/                # Exploratory notebooks (training, visualization)
-├── scripts/                  # Graph generation, utils
-│
-├── .env                      # Local secrets/config
-├── .gitignore
-└── venv/                     # Virtual environment (excluded from GitHub)
+├── app.py                 # Streamlit UI
+├── gradio_app.py          # Gradio UI
+├── ensemble.py            # Vote across the modalities that were provided
+├── gnn_model.py           # 2-layer node-level GCN
+├── notebooks/             # Training and exploration notebooks
+├── scripts/
+├── tests/test_ensemble.py
+└── requirements.txt
 ```
 
-## How to Run
+`models/` and `data/` are gitignored. The apps expect:
 
-**Install Dependencies**
+- `models/stance_model` — a Hugging Face sequence-classification checkpoint
+- `models/gnn_misinformation.pt` — a state dict for `GNNBinaryClassifier(in_channels=4, hidden_channels=16, num_classes=2)`
+
+CLIP weights download from `openai/clip-vit-base-patch32` on first image prediction. There is no `src/` package and no `.env` file in this tree.
+
+## How to run
+
 ```bash
 pip install -r requirements.txt
-```
-**Launch the App**
-
- *Option A*: Gradio UI (Recommended)
-```bash
+python -m unittest tests.test_ensemble -v
 python gradio_app.py
 ```
- *Option B*: Streamlit Version
-```bash
-streamlit run app.py
+
+The Streamlit UI is `streamlit run app.py`. If `models/stance_model` is missing, the text score falls back to a keyword baseline so the demo still runs. When that checkpoint is present, the transformer uses CUDA if a GPU is visible.
+
+## Graph files
+
+Upload a dict of tensors. `torch.load` is called with `weights_only=True`, so a pickled `torch_geometric.data.Data` object is rejected.
+
+```python
+import torch
+
+x = torch.randn((3, 4))  # 4 features, matching GNNBinaryClassifier
+edge_index = torch.tensor([[0, 1, 2], [1, 2, 0]], dtype=torch.long)
+torch.save({"x": x, "edge_index": edge_index}, "graph_test.pt")
 ```
-## Upload Format
 
-- Input Type	|  Format Supported
-- Tweet Text	|  Freeform natural language text
-- Image	      |  .jpg, .png, .jpeg
-- Graph File	|  PyTorch .pt (torch_geometric Data object)
+`gnn_model.py` scores each node. The app averages the node probabilities into one graph score.
 
-### Example Graph File
+## Ensemble
 
-```bash
-    from torch_geometric.data import Data
-    import torch
-    x = torch.randn((3, 16))  # 3 nodes, 16 features
-    edge_index = torch.tensor([[0,1,2],[1,2,0]], dtype=torch.long)
-    graph = Data(x=x, edge_index=edge_index)
-    torch.save(graph, "graph_test.pt")
-```
-## Highlights
-
-- Real-time prediction using cutting-edge models (DeBERTa, CLIP, GNN)
-- Modular architecture — works with 1, 2, or all 3 inputs
-- Gradio and Streamlit interfaces available
-- Ensemble logic improves reliability
-- Confidence explanations: HIGH, MODERATE, LOW
-
-## Potential Improvements (Work in Progress)
-
-- Generate GNN graphs from tweet/retweet timelines
-- LIME/SHAP explanations for each input modality
-- Real-time Twitter API integration
-- Hugging Face Spaces or Docker-based deployment
-- Visual retweet trees or GNN heatmaps
-
+`ensemble.py` weights text, image, and graph only when that input was provided. A confident "fake" lowers the score. With only a confident fake tweet, the result is fake.

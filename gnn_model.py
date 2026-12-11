@@ -4,7 +4,8 @@ from torch_geometric.nn import GCNConv
 
 class GNNBinaryClassifier(torch.nn.Module):
     """
-    A simple 2-layer GCN for binary classification.
+    A 2-layer GCN that returns one logit vector per node.
+    Graph-level scores in the apps are the mean of those node probabilities.
     """
     def __init__(self, in_channels, hidden_channels, num_classes):
         super(GNNBinaryClassifier, self).__init__()
