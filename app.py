@@ -1,5 +1,4 @@
 import torch
-import torch.nn.functional as F
 import streamlit as st
 from transformers import AutoTokenizer, AutoModelForSequenceClassification, CLIPProcessor, CLIPModel
 from PIL import Image
@@ -8,45 +7,54 @@ import matplotlib.pyplot as plt
 import networkx as nx
 from sklearn.manifold import TSNE
 import numpy as np
-from gnn_model import GNNBinaryClassifier  # GCN model
+from types import SimpleNamespace
+
+from ensemble import ensemble_with_gnn, label_confidence
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-# -- Model Loading with Caching (Streamlit) --
+
 @st.cache_resource
 def load_text_model():
-    # Load fine-tuned stance detection model (e.g., DeBERTa-based)
     model = AutoModelForSequenceClassification.from_pretrained("models/stance_model").to(device)
     tokenizer = AutoTokenizer.from_pretrained("models/stance_model")
     return model, tokenizer
 
+
 @st.cache_resource
 def load_clip_model():
-    # Load CLIP for image-text similarity
     model = CLIPModel.from_pretrained("openai/clip-vit-base-patch32").to(device)
     processor = CLIPProcessor.from_pretrained("openai/clip-vit-base-patch32")
     return model, processor
 
+
 @st.cache_resource
 def load_gnn_model():
-    # Initialize GNN and load weights
+    from gnn_model import GNNBinaryClassifier
+
     model = GNNBinaryClassifier(in_channels=4, hidden_channels=16, num_classes=2)
-    model.load_state_dict(torch.load("models/gnn_misinformation.pt", map_location=device))
+    state = torch.load("models/gnn_misinformation.pt", map_location=device, weights_only=True)
+    model.load_state_dict(state)
     model.to(device).eval()
     return model
 
-# -- Utility Function to Qualify Confidence Levels --
-def label_confidence(score):
-    if score >= 0.7:
-        return "🟢 HIGH"
-    elif score >= 0.3:
-        return "🟠 MODERATE"
-    else:
-        return "🔴 LOW"
 
-# -- Prediction Functions --
+def load_uploaded_graph(path):
+    """Load a graph saved as a dict of tensors, not a pickled PyG Data object."""
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(payload, dict) or "x" not in payload or "edge_index" not in payload:
+        raise ValueError(
+            "Save the graph with torch.save({'x': x, 'edge_index': edge_index}, path)"
+        )
+    return SimpleNamespace(
+        x=payload["x"],
+        edge_index=payload["edge_index"],
+        y=payload.get("y"),
+    )
+
+
 def predict_stance(text):
-    # Tokenize and run text model
+    stance_model, stance_tokenizer = load_text_model()
     inputs = stance_tokenizer(text, return_tensors="pt", truncation=True, padding=True, max_length=128)
     inputs = {k: v.to(device) for k, v in inputs.items()}
     with torch.no_grad():
@@ -56,40 +64,32 @@ def predict_stance(text):
     confidence = probs[0, pred_label].item()
     return ("real" if pred_label == 1 else "fake"), confidence
 
+
 def predict_clip(image, caption):
-    # Preprocess and run CLIP
+    clip_model, clip_processor = load_clip_model()
     inputs = clip_processor(text=[caption], images=image, return_tensors="pt", padding=True)
     inputs = {k: v.to(device) for k, v in inputs.items()}
     with torch.no_grad():
         outputs = clip_model(**inputs)
-        # Compute cosine similarity between image and text embeddings
         img_emb = outputs.image_embeds.cpu().numpy()
         txt_emb = outputs.text_embeds.cpu().numpy()
-        sim = float(cosine_similarity(img_emb, txt_emb)[0,0])
-    label = "real" if sim > 0.3 else "fake"  # threshold 0.3 (heuristic)
+        sim = float(cosine_similarity(img_emb, txt_emb)[0, 0])
+    label = "real" if sim > 0.3 else "fake"
     return label, sim
 
+
 def predict_with_gnn(graph_data):
-    # Load GNN model and run on graph data
+    """Average the node logits. The GCN itself is node-level, not a graph classifier."""
     model = load_gnn_model()
-    graph_data = graph_data.to(device)
+    x = graph_data.x.to(device)
+    edge_index = graph_data.edge_index.to(device)
     with torch.no_grad():
-        out = model(graph_data.x, graph_data.edge_index)
-    # Assume a single node or unified label per graph
-    pred_node = out.argmax(dim=1)
-    # If multiple nodes, this picks the first; customize if needed
-    final_pred = pred_node[0].item() if pred_node.numel() > 0 else 0
-    return "real" if final_pred == 1 else "fake"
+        out = model(x, edge_index)
+        probs = torch.softmax(out, dim=1)
+    real_prob = probs[:, 1].mean().item() if probs.size(1) > 1 else probs.mean().item()
+    return ("real" if real_prob >= 0.5 else "fake"), real_prob
 
-def ensemble_with_gnn(text_pred, text_conf, clip_pred, clip_conf, gnn_pred, alpha=0.4, beta=0.3):
-    # Convert labels to scores (1 for "real", 0 for "fake")
-    t_score = 1 if text_pred == "real" else 0
-    c_score = 1 if clip_pred == "real" else 0
-    g_score = 1 if gnn_pred == "real" else 0
-    score = alpha * text_conf * t_score + beta * clip_conf * c_score + (1 - alpha - beta) * g_score
-    return ("real" if score >= 0.5 else "fake"), round(score, 3)
 
-# -- Graph Visualization Helpers --
 def visualize_graph(graph_data):
     G = nx.Graph()
     edge_list = graph_data.edge_index.t().tolist()
@@ -98,14 +98,20 @@ def visualize_graph(graph_data):
     nx.draw(G, ax=ax, with_labels=True)
     st.pyplot(fig)
 
+
 def visualize_tsne(model, graph_data):
-    # Get node embeddings from first GCN layer
+    if getattr(graph_data, "y", None) is None:
+        st.info("This graph file has no node labels, so the embedding plot is skipped.")
+        return
     model.eval()
     with torch.no_grad():
-        embeds = model.conv1(graph_data.x, graph_data.edge_index).cpu().numpy()
+        embeds = model.conv1(graph_data.x.to(device), graph_data.edge_index.to(device)).cpu().numpy()
+    labels = graph_data.y.cpu().numpy()
+    if len(embeds) < 2:
+        st.info("Need at least two nodes for a t-SNE plot.")
+        return
     tsne = TSNE(n_components=2, random_state=42)
     tsne_embeds = tsne.fit_transform(embeds)
-    labels = graph_data.y.cpu().numpy()
     fig, ax = plt.subplots(figsize=(6, 4))
     for label in np.unique(labels):
         idx = labels == label
@@ -114,55 +120,55 @@ def visualize_tsne(model, graph_data):
     ax.set_title("GCN Node Embeddings (t-SNE)")
     st.pyplot(fig)
 
-# -- Load models once --
-stance_model, stance_tokenizer = load_text_model()
-clip_model, clip_processor = load_clip_model()
 
-# -- Streamlit UI --
 if __name__ == "__main__":
     st.title("Disaster Misinformation Detector (Multimodal)")
     st.markdown("Analyze a disaster-related tweet using **text**, **image**, and **graph** data.")
+    st.caption("Checkpoints under models/ are not in git. A missing image or graph is skipped, not labeled real.")
 
-    tweet = st.text_area("📝 Tweet Text")
-    image_file = st.file_uploader("📷 Upload Disaster Image (optional)", type=["jpg", "jpeg", "png"])
-    graph_file = st.file_uploader("📈 Upload Graph Data (.pt, optional)", type=["pt"])
+    tweet = st.text_area("Tweet Text")
+    image_file = st.file_uploader("Upload Disaster Image (optional)", type=["jpg", "jpeg", "png"])
+    graph_file = st.file_uploader("Upload Graph Data (.pt, optional)", type=["pt"])
 
     if st.button("Run Misinformation Check"):
         if not tweet:
             st.warning("Please enter tweet text.")
         else:
-            # Text prediction
             text_pred, text_conf = predict_stance(tweet)
             st.markdown(f"**Text:** `{text_pred.upper()}` ({text_conf:.2f}) → {label_confidence(text_conf)}")
 
-            # Image prediction
+            clip_pred, clip_conf = None, None
             if image_file:
                 image = Image.open(image_file).convert("RGB")
-                st.image(image, caption="Uploaded Image", use_column_width=True)
+                st.image(image, caption="Uploaded Image")
                 clip_pred, clip_conf = predict_clip(image, tweet)
-                st.markdown(f"**Image:** `{clip_pred.upper()}` (Similarity: {clip_conf:.2f}) → {label_confidence(clip_conf)}")
+                st.markdown(
+                    f"**Image:** `{clip_pred.upper()}` (Similarity: {clip_conf:.2f}) → {label_confidence(clip_conf)}"
+                )
             else:
-                clip_pred, clip_conf = "real", 0.5  # default neutral
+                st.markdown("**Image:** skipped")
 
-            # Graph prediction
+            gnn_pred, gnn_conf = None, None
             if graph_file:
                 try:
-                    graph_data = torch.load(graph_file, map_location=device)
-                    gnn_pred = predict_with_gnn(graph_data)
-                    st.markdown(f"**Graph (GNN):** `{gnn_pred.upper()}`")
+                    graph_data = load_uploaded_graph(graph_file)
+                    gnn_pred, gnn_conf = predict_with_gnn(graph_data)
+                    st.markdown(f"**Graph (GNN):** `{gnn_pred.upper()}` ({gnn_conf:.2f})")
                     st.markdown("**Graph structure:**")
                     visualize_graph(graph_data)
                     visualize_tsne(load_gnn_model(), graph_data)
-                except Exception as e:
-                    st.error(f"GNN graph loading failed: {e}")
-                    gnn_pred = "real"
+                except Exception as exc:
+                    st.error(f"GNN graph loading failed: {exc}")
             else:
-                gnn_pred = "real"
+                st.markdown("**Graph:** skipped")
 
-            # Ensemble
-            final_pred, final_score = ensemble_with_gnn(text_pred, text_conf, clip_pred, clip_conf, gnn_pred)
+            final_pred, final_score = ensemble_with_gnn(
+                text_pred, text_conf, clip_pred, clip_conf, gnn_pred, gnn_conf
+            )
             st.markdown("---")
             if final_pred == "real":
                 st.success(f"**Final Decision: REAL** (Score: {final_score}, {label_confidence(final_score)})")
-            else:
+            elif final_pred == "fake":
                 st.error(f"**Final Decision: FAKE** (Score: {final_score}, {label_confidence(final_score)})")
+            else:
+                st.warning("No modality produced a score.")
